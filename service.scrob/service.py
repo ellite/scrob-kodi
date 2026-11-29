@@ -234,9 +234,12 @@ def _refresh_token(stale_access=None):
             xbmc.log('[service.scrob] token refresh rejected: {}'.format(err or exc.status), xbmc.LOGWARNING)
             if err in ('invalid_grant', 'invalid_request', 'unauthorized_client'):
                 _delete_tokens()
+            elif exc.status >= 500:
+                _notify_connection_failure(s['url'], exc, exc.status)
             return None
         except Exception as exc:
             xbmc.log('[service.scrob] token refresh failed: {}'.format(exc), xbmc.LOGWARNING)
+            _notify_connection_failure(s['url'], exc)
             return None
         return _save_tokens(resp).get('access_token')
 
@@ -251,7 +254,7 @@ def _access_token():
     return _refresh_token()
 
 
-def _notify_connection_failure(url, detail):
+def _notify_connection_failure(url, detail, status=None):
     global _connection_down, _last_connection_alert
     now = time.time()
     with _connection_alert_lock:
@@ -262,15 +265,18 @@ def _notify_connection_failure(url, detail):
             should_notify = now - _last_connection_alert >= 300
         if should_notify:
             _last_connection_alert = now
-    try:
-        xbmcgui.Dialog().notification(
-            'Scrob',
-            u'Unable to connect to {}'.format(url),
-            xbmcgui.NOTIFICATION_ERROR)
-    except Exception:
-        pass
     xbmc.log('[service.scrob] connection failure: {} ({})'.format(url, detail),
              xbmc.LOGWARNING)
+    if not should_notify:
+        return
+    if status:
+        message = u'Server returned HTTP {} from {}'.format(status, url)
+    else:
+        message = u'Unable to connect to {}'.format(url)
+    try:
+        xbmcgui.Dialog().notification('Scrob', message, xbmcgui.NOTIFICATION_ERROR)
+    except Exception:
+        pass
 
 
 def _notify_connection_restored(url):
@@ -326,11 +332,12 @@ def _api(path, payload=None, timeout=15):
                     return result
                 except Exception as retry_exc:
                     xbmc.log('[service.scrob] request retry failed: {}'.format(retry_exc), xbmc.LOGWARNING)
-                    _notify_connection_failure(s['url'], retry_exc)
+                    _notify_connection_failure(s['url'], retry_exc,
+                                               getattr(retry_exc, 'status', None))
                     return None
         xbmc.log('[service.scrob] request failed: HTTP {} ({})'.format(exc.status, path), xbmc.LOGWARNING)
         if exc.status not in (401, 403):
-            _notify_connection_failure(s['url'], 'HTTP {}'.format(exc.status))
+            _notify_connection_failure(s['url'], 'HTTP {}'.format(exc.status), exc.status)
         return None
     except Exception as exc:
         xbmc.log('[service.scrob] request failed: {} ({})'.format(exc, path), xbmc.LOGWARNING)
@@ -876,12 +883,31 @@ def _show_uniqueid(tvshowid):
     return uid
 
 
+# Resolution tags, matched only as whole words.
+_RESOLUTION_TAGS = re.compile(
+    r'(?<![^\W_])(?:(?:480|576|720|1080|1440|2160|4320)[pi]|4k|8k|uhd)(?![^\W_])',
+    re.I)
+
+
+def _strip_resolution(name):
+    """Drop resolution tags and any brackets or separators they leave empty.
+    A name made of nothing but tags is returned unchanged."""
+    cleaned, found = _RESOLUTION_TAGS.subn('', name)
+    if not found:
+        return name
+    cleaned = re.sub(r'([\[\(])[\s-]+', r'\1', cleaned)
+    cleaned = re.sub(r'[\s-]+([\]\)])', r'\1', cleaned)
+    cleaned = re.sub(r'\[\]|\(\)', '', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip(' -')
+    return cleaned or name
+
+
 def _clean_filename_title(value):
     value = unquote(value or '').replace('\\', '/')
     value = value.rsplit('/', 1)[-1]
     value = re.sub(r'\.[a-z0-9]{2,4}$', '', value, flags=re.I)
     value = re.sub(r'[._]+', ' ', value)
-    return re.sub(r'\s+', ' ', value).strip()
+    return _strip_resolution(re.sub(r'\s+', ' ', value).strip())
 
 
 def _clean_standalone_showtitle(value):
@@ -889,6 +915,33 @@ def _clean_standalone_showtitle(value):
                    '', value, flags=re.I)
     value = re.sub(r'\s*[\-._]\s*\d+\s*$', '', value)
     return re.sub(r'\s+', ' ', value).strip(' ._-')
+
+
+def _folder_showtitle(parts):
+    """The nearest parent folder that names the show, skipping season folders."""
+    for part in reversed(parts[:-1]):
+        name = _strip_resolution(re.sub(r'[._]+', ' ', part))
+        name = re.sub(r'(?:^|[\s-]+)(?:season\s*\d+|s\d{1,2}|specials)\s*$', '',
+                      name, flags=re.I)
+        name = re.sub(r'\s+', ' ', name).strip(' -')
+        if name and not name.endswith(':'):
+            return name
+    return ''
+
+
+def _movie_title_year(stem):
+    """Split a movie filename into (title, year). A bracketed year wins,
+    otherwise the last plausible one; whatever follows it is release tags."""
+    latest = time.localtime().tm_year + 1
+    for pattern in (r'[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]',
+                    r'(?<![^\s-])((?:19|20)\d{2})(?![^\s-])'):
+        for match in reversed(list(re.finditer(pattern, stem))):
+            title = stem[:match.start()].strip(' -([')
+            year = int(match.group(1))
+            # A year with nothing before it is the title itself ("1917").
+            if title and year <= latest:
+                return title, year
+    return stem, None
 
 
 def _standalone_item(kodi_item, player):
@@ -919,10 +972,8 @@ def _standalone_item(kodi_item, player):
     if season_episode:
         season = int(season_episode.group(1))
         episode = int(season_episode.group(2))
-        showtitle = stem[:season_episode.start()].strip(' ._-')
-        if not showtitle:
-            showtitle = parts[-2] if len(parts) > 1 else ''
-        showtitle = _clean_standalone_showtitle(showtitle)
+        showtitle = _clean_standalone_showtitle(stem[:season_episode.start()])
+        showtitle = showtitle or _folder_showtitle(parts)
         if showtitle:
             item = {'type': 'episode', 'uniqueid': {}, 'showtitle': showtitle,
                     'title': '', 'season': season, 'episode': episode,
@@ -938,28 +989,27 @@ def _standalone_item(kodi_item, player):
             folder_season = int(match.group(1))
             break
 
-    anime_episode = re.search(
-        r'(?:^|[\s._-])(?:e(?:p(?:isode)?)[\s._-]*)?(\d{1,3})(?:v\d)?(?:$|[\s._-])',
-        stem, flags=re.I)
-    if folder_season is not None and anime_episode:
-        episode_start = anime_episode.start()
-        showtitle = stem[:episode_start].strip(' ._-')
-        if not showtitle:
-            showtitle = parts[-2] if len(parts) > 1 else ''
-        showtitle = _clean_standalone_showtitle(showtitle)
+    if folder_season is not None:
+        anime_episode = re.search(
+            r'(?:^|[\s._-])(?:e(?:p(?:isode)?)[\s._-]*)?(\d{1,3})(?:v\d)?(?:$|[\s._-])',
+            stem, flags=re.I)
+    else:
+        # Without a season folder, only an explicit "episode NN" / "ep NN" at
+        # the end of the name (bar [tags]) counts; season 1 is assumed.
+        anime_episode = re.search(
+            r'(?:^|[\s-])(?:episode|ep)[\s-]*(\d{1,3})(?:v\d)?(?=(?:\s*\[[^\]]*\])*$)',
+            stem, flags=re.I)
+    if anime_episode:
+        showtitle = _clean_standalone_showtitle(stem[:anime_episode.start()])
+        showtitle = showtitle or _folder_showtitle(parts)
         if showtitle:
             return {'type': 'episode', 'uniqueid': {}, 'showtitle': showtitle,
-                    'title': '', 'season': folder_season,
+                    'title': '', 'season': 1 if folder_season is None else folder_season,
                     'episode': int(anime_episode.group(1)),
                     '_file': file_path,
                     '_source_paths': source_paths}
 
-    year_match = re.search(r'(?<!\d)((?:19|20)\d{2})(?!\d)', stem)
-    year = int(year_match.group(1)) if year_match else None
-    title = re.sub(r'\s*\(\s*(?:19|20)\d{2}\s*\)\s*', ' ', stem)
-    title = re.sub(r'(?<!\d)(?:19|20)\d{2}(?!\d)', '', title).strip(' ._-')
-    if not title:
-        title = stem
+    title, year = _movie_title_year(stem)
     return {'type': 'movie', 'uniqueid': {}, 'title': title, 'year': year,
             '_file': file_path, '_source_paths': source_paths}
 
@@ -979,7 +1029,8 @@ def _read_item(player, report_unsupported=False):
 
     media_type = kodi_item.get('type', '')
     if media_type not in ('movie', 'episode'):
-        if _settings()['standalone_videos']:
+        # Only unindexed files: live TV, music videos etc. have their own types.
+        if media_type in ('', 'unknown') and _settings()['standalone_videos']:
             standalone = _standalone_item(kodi_item, player)
             if standalone:
                 standalone['_art'] = {}
@@ -990,7 +1041,7 @@ def _read_item(player, report_unsupported=False):
                     pos, total = 0, 0
                 xbmc.log('[service.scrob] standalone playback parsed: type={}, title={}, season={}, episode={}'.format(
                     standalone['type'], standalone.get('title') or standalone.get('showtitle'),
-                    standalone.get('season'), standalone.get('episode')), xbmc.LOGINFO)
+                    standalone.get('season'), standalone.get('episode')), xbmc.LOGDEBUG)
                 return standalone, {'time': _hms(pos), 'totaltime': _hms(total)}
         xbmc.log('[service.scrob] playback ignored: Kodi media type={!r}; '
                  'only movie and episode are supported; showtitle_present={}, '
