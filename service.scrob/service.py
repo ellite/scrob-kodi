@@ -21,6 +21,11 @@ ADDON_ID = 'service.scrob'
 
 DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code'
 
+try:
+    string_types = (basestring,)
+except NameError:
+    string_types = (str,)
+
 
 def _settings():
     a = xbmcaddon.Addon(id=ADDON_ID)
@@ -69,7 +74,7 @@ def _load_exclusions():
     if not isinstance(value, list):
         xbmc.log('[service.scrob] exclusions.json must contain a list', xbmc.LOGWARNING)
         return []
-    return [e for e in value if isinstance(e, str) and e.strip()]
+    return [e for e in value if isinstance(e, string_types) and e.strip()]
 
 
 def _norm_path(path):
@@ -967,6 +972,12 @@ class ScrobMonitor(xbmc.Monitor):
             if tmdb:
                 return ('movie', str(tmdb))
             return ('movie', (item.get('title', '') or '').lower(), item.get('year'))
+
+        uid = item.get('uniqueid') or {}
+        for provider in ('tmdb', 'tvdb', 'imdb'):
+            if uid.get(provider):
+                return ('episode', provider, str(uid[provider]),
+                        item.get('season'), item.get('episode'))
         return ('episode', (item.get('showtitle', '') or '').lower(),
                 item.get('season'), item.get('episode'))
 
