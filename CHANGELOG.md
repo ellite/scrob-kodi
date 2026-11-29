@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.1
+
+- Fix: **Authorize with Scrob** showed a `localhost` link when the Scrob server had no `SERVER_URL` set. The add-on now shows `/link` on the Scrob URL from its settings in that case
+
 ## 1.4.0
 
 - New **Excluded Paths** setting: choose folders or Kodi video sources whose playback is never scrobbled to Scrob (events, progress, mark-as-watched, ratings and the rating popup). Manage the list from **Manage excluded paths** in the Sync settings; an entry covers the folder and everything beneath it

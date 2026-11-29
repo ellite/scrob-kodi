@@ -11,11 +11,12 @@ import xbmcvfs
 
 try:
     from urllib.request import Request, urlopen
-    from urllib.parse import quote, unquote
+    from urllib.parse import quote, unquote, urlparse
     from urllib.error import HTTPError
 except ImportError:
     from urllib2 import Request, urlopen, HTTPError
     from urllib import quote, unquote
+    from urlparse import urlparse
 
 ADDON_ID = 'service.scrob'
 
@@ -358,6 +359,16 @@ def _client_name():
     return u'Kodi – {}'.format(name) if name and name.lower() != 'kodi' else 'Kodi'
 
 
+def _verification_url(server_uri, base_url):
+    """The link to show for device authorization. The server builds its own from
+    SERVER_URL, which defaults to localhost - useless on a phone - so in that
+    case use the address configured in the add-on."""
+    host = (urlparse(server_uri or '').hostname or '').lower()
+    if not host or host in ('localhost', '0.0.0.0', '::1') or host.startswith('127.'):
+        return '{}/link'.format(base_url)
+    return server_uri
+
+
 def _device_authorize():
     s = _settings()
     dialog = xbmcgui.Dialog()
@@ -377,7 +388,7 @@ def _device_authorize():
 
     device_code = start.get('device_code')
     user_code = start.get('user_code', '')
-    verify = start.get('verification_uri') or '{}/link'.format(s['url'])
+    verify = _verification_url(start.get('verification_uri'), s['url'])
     interval = max(2, int(start.get('interval') or 5))
     expires_in = max(60, int(start.get('expires_in') or 900))
     if not device_code or not user_code:
