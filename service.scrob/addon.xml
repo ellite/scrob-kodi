@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="service.scrob" name="Scrob" version="1.4.1" provider-name="Scrob">
+<addon id="service.scrob" name="Scrob" version="1.4.3" provider-name="Scrob">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
   </requires>
@@ -17,6 +17,12 @@
     <license>GPL-3.0-only</license>
     <source>https://github.com/ellite/scrob-kodi</source>
     <news>
+1.4.3
+- Add Kodi notifications for connection failures and recovery
+
+1.4.2
+- Add optional standalone video filename parsing (off by default)
+
 1.4.1
 - Fix exclusions for resolved plugin streams; add a video add-on picker to exclude an entire add-on
 

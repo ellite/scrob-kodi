@@ -26,6 +26,10 @@ try:
 except NameError:
     string_types = (str,)
 
+_connection_alert_lock = threading.Lock()
+_connection_down = False
+_last_connection_alert = 0
+
 
 def _settings():
     a = xbmcaddon.Addon(id=ADDON_ID)
@@ -37,6 +41,7 @@ def _settings():
         'sync_from_scrob': a.getSettingBool('sync_from_scrob'),
         'sync_ratings_from_scrob': a.getSettingBool('sync_ratings_from_scrob'),
         'sync_interval': max(0, int(a.getSetting('sync_interval') or 0)),
+        'standalone_videos': a.getSettingBool('standalone_videos'),
         'watched_threshold': min(100, max(50, int(a.getSetting('watched_threshold') or 90))),
         'rate_on_completion': a.getSettingBool('rate_on_completion'),
         'rating_default': min(10, max(1, int(a.getSetting('rating_default') or 5))),
@@ -246,6 +251,44 @@ def _access_token():
     return _refresh_token()
 
 
+def _notify_connection_failure(url, detail):
+    global _connection_down, _last_connection_alert
+    now = time.time()
+    with _connection_alert_lock:
+        if not _connection_down:
+            _connection_down = True
+            should_notify = True
+        else:
+            should_notify = now - _last_connection_alert >= 300
+        if should_notify:
+            _last_connection_alert = now
+    try:
+        xbmcgui.Dialog().notification(
+            'Scrob',
+            u'Unable to connect to {}'.format(url),
+            xbmcgui.NOTIFICATION_ERROR)
+    except Exception:
+        pass
+    xbmc.log('[service.scrob] connection failure: {} ({})'.format(url, detail),
+             xbmc.LOGWARNING)
+
+
+def _notify_connection_restored(url):
+    global _connection_down
+    with _connection_alert_lock:
+        if not _connection_down:
+            return
+        _connection_down = False
+    try:
+        xbmcgui.Dialog().notification(
+            'Scrob',
+            u'Connected to {}'.format(url),
+            xbmcgui.NOTIFICATION_INFO)
+    except Exception:
+        pass
+    xbmc.log('[service.scrob] connection restored: {}'.format(url), xbmc.LOGINFO)
+
+
 def _api(path, payload=None, timeout=15):
     """Call {url}/api/proxy/{path} — GET when payload is None, else POST.
     Authenticates with the device token when the add-on has been authorized,
@@ -270,20 +313,28 @@ def _api(path, payload=None, timeout=15):
         return _http_json(url, payload, headers, timeout)
 
     try:
-        return _call(token)
+        result = _call(token)
+        _notify_connection_restored(s['url'])
+        return result
     except _HTTPError as exc:
         if exc.status == 401 and token:
             fresh = _refresh_token(stale_access=token)
             if fresh:
                 try:
-                    return _call(fresh)
+                    result = _call(fresh)
+                    _notify_connection_restored(s['url'])
+                    return result
                 except Exception as retry_exc:
                     xbmc.log('[service.scrob] request retry failed: {}'.format(retry_exc), xbmc.LOGWARNING)
+                    _notify_connection_failure(s['url'], retry_exc)
                     return None
         xbmc.log('[service.scrob] request failed: HTTP {} ({})'.format(exc.status, path), xbmc.LOGWARNING)
+        if exc.status not in (401, 403):
+            _notify_connection_failure(s['url'], 'HTTP {}'.format(exc.status))
         return None
     except Exception as exc:
         xbmc.log('[service.scrob] request failed: {} ({})'.format(exc, path), xbmc.LOGWARNING)
+        _notify_connection_failure(s['url'], exc)
         return None
 
 
@@ -825,6 +876,94 @@ def _show_uniqueid(tvshowid):
     return uid
 
 
+def _clean_filename_title(value):
+    value = unquote(value or '').replace('\\', '/')
+    value = value.rsplit('/', 1)[-1]
+    value = re.sub(r'\.[a-z0-9]{2,4}$', '', value, flags=re.I)
+    value = re.sub(r'[._]+', ' ', value)
+    return re.sub(r'\s+', ' ', value).strip()
+
+
+def _clean_standalone_showtitle(value):
+    value = re.sub(r'\s*[\-._]\s*(?:epis(?:o|i)d?e|ep|e)\s*[\-._]?\s*\d+\s*$',
+                   '', value, flags=re.I)
+    value = re.sub(r'\s*[\-._]\s*\d+\s*$', '', value)
+    return re.sub(r'\s+', ' ', value).strip(' ._-')
+
+
+def _standalone_item(kodi_item, player):
+    """Fallback metadata for unindexed video files, used only when the setting
+    is enabled. It deliberately avoids guessing IMDb/TMDB IDs."""
+    file_path = kodi_item.get('file') or ''
+    if not file_path:
+        source_paths = _playback_source_paths(player)
+        file_path = next((p for p in source_paths if p), '')
+    else:
+        source_paths = _playback_source_paths(player)
+    if not file_path:
+        return None
+
+    clean_path = unquote(file_path).replace('\\', '/').split('?', 1)[0]
+    parts = [p for p in clean_path.split('/') if p]
+    stem = _clean_filename_title(parts[-1])
+    if not stem:
+        return None
+
+    season_episode = re.search(
+        r'(?:^|[\s._-])s(?:eason)?[\s._-]*(\d{1,2})[\s._-]*'
+        r'e(?:p(?:isode)?)?[\s._-]*(\d{1,3})(?:$|[\s._-])',
+        stem, flags=re.I)
+    if not season_episode:
+        season_episode = re.search(r'(?:^|[\s._-])(\d{1,2})x(\d{1,3})(?:$|[\s._-])',
+                                   stem, flags=re.I)
+    if season_episode:
+        season = int(season_episode.group(1))
+        episode = int(season_episode.group(2))
+        showtitle = stem[:season_episode.start()].strip(' ._-')
+        if not showtitle:
+            showtitle = parts[-2] if len(parts) > 1 else ''
+        showtitle = _clean_standalone_showtitle(showtitle)
+        if showtitle:
+            item = {'type': 'episode', 'uniqueid': {}, 'showtitle': showtitle,
+                    'title': '', 'season': season, 'episode': episode,
+                    '_file': file_path,
+                    '_source_paths': source_paths}
+            return item
+
+    folder_season = None
+    for part in reversed(parts[:-1]):
+        match = re.search(r'(?:^|[\s._-])season[\s._-]*(\d{1,2})(?:$|[\s._-])',
+                          unquote(part), flags=re.I)
+        if match:
+            folder_season = int(match.group(1))
+            break
+
+    anime_episode = re.search(
+        r'(?:^|[\s._-])(?:e(?:p(?:isode)?)[\s._-]*)?(\d{1,3})(?:v\d)?(?:$|[\s._-])',
+        stem, flags=re.I)
+    if folder_season is not None and anime_episode:
+        episode_start = anime_episode.start()
+        showtitle = stem[:episode_start].strip(' ._-')
+        if not showtitle:
+            showtitle = parts[-2] if len(parts) > 1 else ''
+        showtitle = _clean_standalone_showtitle(showtitle)
+        if showtitle:
+            return {'type': 'episode', 'uniqueid': {}, 'showtitle': showtitle,
+                    'title': '', 'season': folder_season,
+                    'episode': int(anime_episode.group(1)),
+                    '_file': file_path,
+                    '_source_paths': source_paths}
+
+    year_match = re.search(r'(?<!\d)((?:19|20)\d{2})(?!\d)', stem)
+    year = int(year_match.group(1)) if year_match else None
+    title = re.sub(r'\s*\(\s*(?:19|20)\d{2}\s*\)\s*', ' ', stem)
+    title = re.sub(r'(?<!\d)(?:19|20)\d{2}(?!\d)', '', title).strip(' ._-')
+    if not title:
+        title = stem
+    return {'type': 'movie', 'uniqueid': {}, 'title': title, 'year': year,
+            '_file': file_path, '_source_paths': source_paths}
+
+
 def _read_item(player, report_unsupported=False):
     """Read the current player item via JSON-RPC and position. Returns (item, player_state) or (None, None)."""
     try:
@@ -840,6 +979,19 @@ def _read_item(player, report_unsupported=False):
 
     media_type = kodi_item.get('type', '')
     if media_type not in ('movie', 'episode'):
+        if _settings()['standalone_videos']:
+            standalone = _standalone_item(kodi_item, player)
+            if standalone:
+                standalone['_art'] = {}
+                try:
+                    pos = player.getTime()
+                    total = player.getTotalTime()
+                except Exception:
+                    pos, total = 0, 0
+                xbmc.log('[service.scrob] standalone playback parsed: type={}, title={}, season={}, episode={}'.format(
+                    standalone['type'], standalone.get('title') or standalone.get('showtitle'),
+                    standalone.get('season'), standalone.get('episode')), xbmc.LOGINFO)
+                return standalone, {'time': _hms(pos), 'totaltime': _hms(total)}
         xbmc.log('[service.scrob] playback ignored: Kodi media type={!r}; '
                  'only movie and episode are supported; showtitle_present={}, '
                  'season={}, episode={}'.format(
@@ -861,6 +1013,14 @@ def _read_item(player, report_unsupported=False):
         item['showtitle'] = kodi_item.get('showtitle', '')
         item['season'] = kodi_item.get('season', 0)
         item['episode'] = kodi_item.get('episode', 0)
+
+    xbmc.log('[service.scrob] Kodi item: type={}, title={}, showtitle={}, season={}, episode={}, uniqueid={}'.format(
+        media_type,
+        item.get('title', ''),
+        item.get('showtitle', ''),
+        item.get('season', ''),
+        item.get('episode', ''),
+        json.dumps(uid, sort_keys=True)), xbmc.LOGDEBUG)
 
     try:
         pos = player.getTime()

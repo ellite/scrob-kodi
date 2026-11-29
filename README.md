@@ -46,6 +46,7 @@ Kodi repository and add-on for [Scrob](https://github.com/ellite/scrob) — the 
 | Setting | Description | Default |
 |---|---|---|
 | **Send events to Scrob** | Scrobble playback events (play/pause/resume/stop) to Scrob | on |
+| **Scrobble standalone video files** | Parse filename-based metadata for videos outside the Kodi library | off |
 | **Mark watched at (% of runtime)** | Playback past this percentage counts as a completed watch, even if you stop before the very end | `90` |
 | **Keep Kodi library in sync from Scrob** | On startup, raise local play counts to match Scrob | on |
 | **Also sync ratings from Scrob** | Pull Scrob ratings into the library as `userrating` (only fills titles that have no local rating) | on |
@@ -67,11 +68,13 @@ Kodi repository and add-on for [Scrob](https://github.com/ellite/scrob) — the 
 
 Requests authenticate with the OAuth device token from **Authorize with Scrob** when present (it is refreshed automatically), otherwise with the **API Key**. The token is stored in the add-on's profile directory (`auth.json`), separate from the exported settings.
 
+If Scrob becomes unreachable, Kodi shows a connection warning. After a successful request, Kodi shows a single restored notification; repeat failures are throttled to avoid popup spam.
+
 A title is reported as a completed watch when playback passes the **Mark watched at** percentage, when it plays to the very end, or when you mark it watched from the Kodi menu (Kodi's own `VideoLibrary.OnUpdate` event).
 
 When **Keep Kodi library in sync from Scrob** is enabled, the add-on pulls your watch counts (and, optionally, ratings) from Scrob on startup — and, if **Re-sync from Scrob every** is set, on that interval — and writes them into the local library so watched state carries across multiple Kodi instances. Local values are only ever raised, never lowered, and a local rating is never overwritten.
 
-Only `movie` and `episode` media types are scrobbled; music and other content is ignored.
+Only `movie` and `episode` media types are scrobbled; music and other content is ignored. With **Scrobble standalone video files** enabled, unindexed video files can be parsed from filenames, such as `S01E02`, `1x02`, or `title - episode 01`, and are sent as episode or movie metadata. This option is off by default because filename matching is less reliable than Kodi library IDs.
 
 Anything playing from an excluded path is never sent to Scrob — no play/pause/stop events, progress, mark-as-watched, ratings or rating popup. An entry matches that folder and everything beneath it (case-insensitive; credentials in `smb://user:pass@host/...` are ignored), and a `stack://` item is excluded if any part is. Exclusions only affect what is sent to Scrob; syncing from Scrob into your library is unchanged. Plugin (`plugin://`) items have no file path, so they cannot be excluded this way.
 

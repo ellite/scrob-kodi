@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.3
+
+- Add Kodi notifications for Scrob connection failures and recovery, with throttling for repeated failures
+
+## 1.4.2
+
+- Add optional **Scrobble standalone video files** setting (default off). Parse unindexed movie and episode filenames as a fallback when Kodi library metadata is unavailable
+
 ## 1.4.1
 
 - Add normal-level playback diagnostics for unsupported Kodi media types, exclusions, disabled sending and request results, without logging stream URLs or credentials

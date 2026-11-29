@@ -61,6 +61,11 @@
                     <default>true</default>
                     <control type="toggle"/>
                 </setting>
+                <setting id="standalone_videos" type="boolean" label="30030">
+                    <level>0</level>
+                    <default>false</default>
+                    <control type="toggle"/>
+                </setting>
                 <setting id="watched_threshold" type="integer" label="30015">
                     <level>0</level>
                     <default>90</default>

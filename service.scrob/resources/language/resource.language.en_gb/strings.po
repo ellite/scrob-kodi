@@ -104,3 +104,7 @@ msgstr ""
 msgctxt "#30029"
 msgid "No video add-ons found"
 msgstr ""
+
+msgctxt "#30030"
+msgid "Scrobble standalone video files"
+msgstr ""
